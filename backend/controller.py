@@ -14,6 +14,13 @@ from clip_index import CLIPIndex
 from clip_processor import CLIPProcessor
 from mcp_runtime import is_path_within_approved_roots
 from search_engine import SearchEngine
+from video_pipeline import (
+    VISION_MODEL_VER,
+    VideoIndexingManager,
+    load_video_settings,
+    save_video_settings,
+)
+from video_search import VideoSearchEngine
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +30,9 @@ class Controller:
     SUPPORTED_EXTENSIONS = (
         ".jpg", ".jpeg", ".png", ".webp", ".bmp",
         ".tif", ".tiff", ".gif", ".heic", ".heif",
+    )
+    SUPPORTED_VIDEO_EXTENSIONS = (
+        ".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi",
     )
 
     def __init__(
@@ -70,6 +80,7 @@ class Controller:
         self.db = db.Database(os.path.join(self.data_dir, "faces.db"))
         self.idx = indexer.FaissIndex(os.path.join(self.data_dir, "faces.index"))
         self.clip_index = CLIPIndex(os.path.join(self.data_dir, "clip.index"))
+        self.video_clip_index = CLIPIndex(os.path.join(self.data_dir, "video_clip.index"))
         self.db.reconcile_clip_status(self.clip_index.get_all_ids())
 
         # Lazy worker pool and lazy main-process CLIP processor
@@ -80,6 +91,18 @@ class Controller:
         self._clip_proc: CLIPProcessor | None = None
         self._clip_lock = threading.Lock()
         self.search_engine = SearchEngine(self.db, self.clip_index, self.get_clip_processor)
+        self.video_search_engine = VideoSearchEngine(self.db, self.video_clip_index, self.get_clip_processor)
+        self.video_manager = VideoIndexingManager(
+            self.db,
+            self.idx,
+            self.video_clip_index,
+            self.get_clip_processor,
+            self.data_dir,
+            self.save_indexes,
+        )
+        v_settings = load_video_settings(self.data_dir)
+        if v_settings.get("owner_face_id") is not None:
+            self.db.set_owner_aliases(int(v_settings["owner_face_id"]))
 
     def get_clip_processor(self) -> CLIPProcessor:
         """Lazily create the main-process CLIPProcessor on first semantic search."""
@@ -123,10 +146,11 @@ class Controller:
             return False
 
     def save_indexes(self) -> None:
-        """Atomically save both FAISS indexes."""
+        """Atomically save FAISS indexes."""
         try:
             self.idx.save()
             self.clip_index.save()
+            self.video_clip_index.save()
         except Exception as exc:
             logger.error("Error saving indexes: %s", exc)
 
@@ -135,6 +159,7 @@ class Controller:
         folder_path: str,
         approved_roots: list[str] | None = None,
         max_new_images: int | None = None,
+        max_new_videos: int | None = None,
     ) -> dict:
         """
         Walk folder_path, detect new or mtime-modified images, deduplicate against
@@ -160,6 +185,8 @@ class Controller:
                 "new_images": 0,
                 "processed_images": 0,
                 "failed_images": 0,
+                "total_videos": 0,
+                "new_videos": 0,
                 "error": None,
                 "started_at": now_iso,
                 "completed_at": None,
@@ -169,15 +196,22 @@ class Controller:
 
         try:
             all_image_paths: list[str] = []
+            all_video_paths: list[str] = []
             for root, _, files in os.walk(canonical_folder):
                 for fn in files:
-                    if not fn.lower().endswith(self.SUPPORTED_EXTENSIONS):
+                    lower_fn = fn.lower()
+                    is_img = lower_fn.endswith(self.SUPPORTED_EXTENSIONS)
+                    is_vid = (not is_img) and lower_fn.endswith(self.SUPPORTED_VIDEO_EXTENSIONS)
+                    if not is_img and not is_vid:
                         continue
                     full_path = os.path.join(root, fn)
                     if approved_roots is not None and not is_path_within_approved_roots(full_path, approved_roots):
                         logger.warning("Skipping symlink outside approved roots: %s", full_path)
                         continue
-                    all_image_paths.append(full_path)
+                    if is_img:
+                        all_image_paths.append(full_path)
+                    else:
+                        all_video_paths.append(full_path)
 
             processed_meta = self.db.get_processed_images_meta()
             clip_indexed_ids = self.db.get_clip_indexed_image_ids()
@@ -198,6 +232,25 @@ class Controller:
                     elif img_id not in clip_indexed_ids:
                         # Backfill missing CLIP embeddings without clearing existing face tags
                         to_process.append(path)
+
+            videos_meta = self.db.get_videos_meta()
+            videos_to_process: list[str] = []
+            for v_path in all_video_paths:
+                real_vp = os.path.realpath(v_path)
+                meta_row = videos_meta.get(real_vp) or videos_meta.get(v_path)
+                if meta_row is None:
+                    videos_to_process.append(real_vp)
+                    continue
+                try:
+                    cur_mtime = os.path.getmtime(real_vp)
+                except OSError:
+                    continue
+                if (
+                    abs(cur_mtime - meta_row["mtime"]) > 1e-6
+                    or meta_row["status"] not in ("searchable", "complete")
+                    or meta_row["vision_model_ver"] != VISION_MODEL_VER
+                ):
+                    videos_to_process.append(real_vp)
         except Exception as exc:
             with self.scan_lock:
                 job = self.jobs[scan_id]
@@ -215,6 +268,8 @@ class Controller:
                         "status": "failed",
                         "total_images": len(all_image_paths),
                         "new_images": len(to_process),
+                        "total_videos": len(all_video_paths),
+                        "new_videos": len(videos_to_process),
                         "error": (
                             f"Folder contains {len(to_process)} images to index, exceeding the "
                             f"headless limit of {max_new_images}."
@@ -225,6 +280,29 @@ class Controller:
                 self._job_events[scan_id].set()
                 return dict(job)
 
+        if max_new_videos is not None and len(videos_to_process) > max_new_videos:
+            with self.scan_lock:
+                job = self.jobs[scan_id]
+                job.update(
+                    {
+                        "status": "failed",
+                        "total_images": len(all_image_paths),
+                        "new_images": len(to_process),
+                        "total_videos": len(all_video_paths),
+                        "new_videos": len(videos_to_process),
+                        "error": (
+                            f"Folder contains {len(videos_to_process)} videos to index, exceeding the "
+                            f"headless limit of {max_new_videos}."
+                        ),
+                        "completed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    }
+                )
+                self._job_events[scan_id].set()
+                return dict(job)
+
+        if videos_to_process:
+            self.video_manager.enqueue_videos(videos_to_process)
+
         if len(to_process) == 0:
             with self.scan_lock:
                 job = self.jobs[scan_id]
@@ -233,6 +311,8 @@ class Controller:
                         "status": "completed",
                         "total_images": len(all_image_paths),
                         "new_images": 0,
+                        "total_videos": len(all_video_paths),
+                        "new_videos": len(videos_to_process),
                         "error": None,
                         "completed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     }
@@ -249,6 +329,8 @@ class Controller:
                     "status": "queued",
                     "total_images": len(all_image_paths),
                     "new_images": len(to_process),
+                    "total_videos": len(all_video_paths),
+                    "new_videos": len(videos_to_process),
                 }
             )
             self._job_items[scan_id] = to_process
@@ -482,9 +564,32 @@ class Controller:
         )
         return results
 
+    def get_video_settings(self) -> dict:
+        return load_video_settings(self.data_dir)
+
+    def update_video_settings(
+        self,
+        tiny_faces_mode: bool | None = None,
+        owner_face_id: int | None = None,
+        clear_owner: bool = False,
+    ) -> dict:
+        current = load_video_settings(self.data_dir)
+        if tiny_faces_mode is not None:
+            current["tiny_faces_mode"] = bool(tiny_faces_mode)
+        if clear_owner:
+            current["owner_face_id"] = None
+            self.db.set_owner_aliases(None)
+        elif owner_face_id is not None:
+            cid, _ = self.db.resolve_face_id(owner_face_id)
+            current["owner_face_id"] = cid
+            self.db.set_owner_aliases(cid)
+        return save_video_settings(self.data_dir, current)
+
     def shutdown(self) -> None:
-        """Persist FAISS indexes, close worker pool, and close DB."""
+        """Stop video worker, persist FAISS indexes, close worker pool, and close DB."""
         logger.info("Shutting down Controller...")
+        if hasattr(self, "video_manager") and self.video_manager is not None:
+            self.video_manager.shutdown()
         self.save_indexes()
         with self._pool_lock:
             pool = self.pool

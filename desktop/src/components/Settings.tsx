@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useAppStore } from '../store';
+import { api, getVideoSettings, updateVideoSettings, type VideoSettings } from '../api';
 import type { McpAuditEntry, McpClientId, McpClientStatus, McpPolicy } from '../electron';
-import { Bot, Check, Copy, Cpu, Plug, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
+import { Bot, Check, Copy, Cpu, Film, Plug, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
 
 const ToggleRow = ({
   title,
@@ -56,6 +57,8 @@ export const Settings = () => {
   const [clientNotice, setClientNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const [auditEntries, setAuditEntries] = useState<McpAuditEntry[]>([]);
   const [copied, setCopied] = useState(false);
+  const [videoSettings, setVideoSettings] = useState<VideoSettings>({ tiny_faces_mode: false, owner_face_id: null });
+  const [namedPeople, setNamedPeople] = useState<{ id: number; name: string }[]>([]);
 
   const refreshMcpState = async () => {
     if (!window.electronAPI?.getMcpPolicy) return;
@@ -78,6 +81,17 @@ export const Settings = () => {
   useEffect(() => {
     if (viewMode === 'settings') {
       void refreshMcpState();
+      getVideoSettings().then(setVideoSettings).catch(console.error);
+      api
+        .get<{ faces: { id: number; name: string | null }[] }>('/faces')
+        .then(({ data }) => {
+          setNamedPeople(
+            (data.faces || [])
+              .filter((f): f is { id: number; name: string } => Boolean(f.name && f.name.trim()))
+              .map((f) => ({ id: f.id, name: f.name.trim() })),
+          );
+        })
+        .catch(console.error);
     }
   }, [viewMode]);
 
@@ -174,6 +188,53 @@ export const Settings = () => {
                 </div>
                 <ActiveBadge />
               </div>
+
+              <div className="border-t border-border pt-4 flex items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-text font-medium text-sm">Owner Identity (“me” / “my”)</h3>
+                  <p className="text-xs text-text-mute mt-1">
+                    Maps “me” / “my” in photo and video searches to your face cluster.
+                  </p>
+                </div>
+                <select
+                  aria-label="Owner Identity"
+                  value={videoSettings.owner_face_id ?? ''}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (!val) {
+                      updateVideoSettings({ clear_owner: true }).then(setVideoSettings).catch(console.error);
+                    } else {
+                      updateVideoSettings({ owner_face_id: Number(val) }).then(setVideoSettings).catch(console.error);
+                    }
+                  }}
+                  className="bg-surface-hi border border-border rounded-lg px-3 py-1.5 text-xs text-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  <option value="">Not set</option>
+                  {namedPeople.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </section>
+
+          <section className="bg-surface border border-border rounded-xl p-6">
+            <div className="flex items-center gap-2.5 mb-4">
+              <Film size={18} className="text-accent" aria-hidden="true" />
+              <h2 className="text-base font-semibold text-text">Video Indexing</h2>
+            </div>
+            <div className="space-y-4">
+              <ToggleRow
+                title="Tiny Faces Mode (1280px)"
+                description="Decode video frames at 1280px instead of 960px to catch smaller distant faces (uses more CPU)."
+                enabled={videoSettings.tiny_faces_mode}
+                onToggle={() => {
+                  const next = !videoSettings.tiny_faces_mode;
+                  updateVideoSettings({ tiny_faces_mode: next }).then(setVideoSettings).catch(console.error);
+                }}
+              />
             </div>
           </section>
 

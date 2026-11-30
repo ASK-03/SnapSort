@@ -111,6 +111,30 @@ class CLIPIndex:
                 order = np.argsort(-scores)[:k_eff]
                 return [(int(target_ids[idx]), float(scores[idx])) for idx in order]
 
+    def reconstruct_many(self, ids: list[int]) -> tuple[list[int], np.ndarray]:
+        """Reconstruct stored float32 vectors for existing IDs, returning (valid_ids, matrix)."""
+        if not ids:
+            return [], np.zeros((0, CLIP_DIM), dtype="float32")
+        with self.lock:
+            if self.index.ntotal == 0:
+                return [], np.zeros((0, CLIP_DIM), dtype="float32")
+            existing = self.get_all_ids()
+            valid_ids = [int(i) for i in ids if int(i) in existing]
+            if not valid_ids:
+                return [], np.zeros((0, CLIP_DIM), dtype="float32")
+            vecs = np.vstack([self.index.reconstruct(vid) for vid in valid_ids]).astype("float32")
+            return valid_ids, vecs
+
+    def remove_ids(self, ids: list[int]) -> int:
+        """Remove a batch of IDs from the index, returning count removed."""
+        if not ids:
+            return 0
+        with self.lock:
+            if self.index.ntotal == 0:
+                return 0
+            arr = np.array([int(i) for i in ids], dtype=np.int64)
+            return int(self.index.remove_ids(arr))
+
     def save(self):
         """Atomically persist the CLIP index using a temporary file and os.replace()."""
         with self.lock:

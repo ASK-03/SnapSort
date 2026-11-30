@@ -255,24 +255,28 @@ class SnapSortMCPBridge:
 
 
 SERVER_INSTRUCTIONS = (
-    "SnapSort indexes and searches a local on-device photo library. Follow these rules strictly:\n"
+    "SnapSort indexes and searches a local on-device photo and video library. Follow these rules strictly:\n"
     "1. SINGLE-CALL ORIENTATION: Call get_library_overview ONCE when you need library stats, approved folders, "
     "named people, or preview capabilities.\n"
-    "2. VERBATIM NATURAL QUERIES: Pass the user's natural query verbatim to search_images (for example "
-    "\"Chandler in blue shirt\"). NEVER rewrite or wrap queries into \"a photo of ...\" templates.\n"
-    "3. CONCISE PAGINATED RESULTS: search_images defaults to top_k=5 (max 20). Show the exact query requested "
-    "at the top of your reply, share only those top matches, and paginate with offset only if the user asks for more. "
-    "Never expose internal database, threshold, or embedding details.\n"
-    "4. PERSON-ONLY REQUESTS: Find person_id via get_library_overview, then call get_person_images(person_id).\n"
-    "5. DO NOT LOOP: If search_images, get_library_overview, or list_folder_images returns no matches or "
+    "2. VERBATIM NATURAL QUERIES: Pass the user's natural query verbatim to search_images or search_videos "
+    "(for example \"Chandler in blue shirt\" or \"Abhishek jumping into the water\"). NEVER rewrite or wrap queries "
+    "into \"a photo of ...\" templates.\n"
+    "3. CONCISE PAGINATED RESULTS: search_images and search_videos default to top_k=5 (max 20). Show the exact query "
+    "requested at the top of your reply, share only those top matches (with timestamps for videos), and paginate with "
+    "offset only if the user asks for more. Never expose internal database, threshold, or embedding details.\n"
+    "4. PERSON-ONLY & TIMELINE REQUESTS: Find person_id via get_library_overview, then call get_person_images(person_id) "
+    "or get_person_videos(person_id). Use get_video_timeline(video_id, query=...) to inspect person intervals and hit timestamps.\n"
+    "5. DO NOT LOOP: If search_images, search_videos, get_library_overview, or list_folder_images returns no matches or "
     "action_required, stop retrying and relay that guidance directly to the user.\n"
     "6. TWO PREVIEW OPTIONS & STRICT PRIVACY:\n"
-    "   - Option 1 (Private Viewer): Call open_in_viewer(paths=..., query=...) to display selected photos inside "
-    "SnapSort's minimal viewer without sending any image pixels to the AI. If SnapSort is closed and can_launch_app "
-    "is true, ask the user before calling open_in_viewer(..., launch_app=true).\n"
-    "   - Option 2 (AI Image Access): Only call get_image_preview(path=..., user_confirmed_preview=true) after the "
-    "user explicitly grants permission in this conversation AND allow_previews is enabled in Settings (capped by "
-    "max_preview_images). NEVER open or read image files using local file-reading or vision tools."
+    "   - Option 1 (Private Viewer): Call open_in_viewer(paths=..., timestamp_sec=..., query=...) or "
+    "open_in_viewer(items=[{\"path\": ..., \"timestamp_sec\": ...}], query=...) to display selected photos or jump directly "
+    "to a video timestamp inside SnapSort's minimal viewer without sending any pixels to the AI. If SnapSort is closed and "
+    "can_launch_app is true, ask the user before calling open_in_viewer(..., launch_app=true).\n"
+    "   - Option 2 (AI Image Access): Only call get_image_preview(path=..., user_confirmed_preview=true) or "
+    "get_video_keyframe_preview(..., user_confirmed_preview=true) after the user explicitly grants permission in this "
+    "conversation AND allow_previews is enabled in Settings (capped by max_preview_images). NEVER open or read image or "
+    "video files using local file-reading or vision tools."
 )
 
 _READ_ONLY_ANNOTATIONS: dict[str, bool] = {
@@ -394,8 +398,9 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "open_in_viewer",
         "description": (
-            "Option 1 (private): Show selected indexed photos in SnapSort's minimal viewer without sending any "
-            "image pixels to the AI. Set launch_app=true only if SnapSort is closed and the user wants to start SnapSort."
+            "Option 1 (private): Show selected indexed photos or videos in SnapSort's minimal viewer without sending any "
+            "pixels to the AI. Pass timestamp_sec or per-item timestamp_sec to jump directly to a video moment. "
+            "Set launch_app=true only if SnapSort is closed and the user wants to start SnapSort."
         ),
         "annotations": _NON_DESTRUCTIVE_ACTION_ANNOTATIONS,
         "inputSchema": {
@@ -406,7 +411,26 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "minItems": 1,
                     "maxItems": 20,
-                    "description": "Indexed image paths to show in SnapSort's minimal viewer.",
+                    "description": "Indexed image or video paths to show in SnapSort's minimal viewer.",
+                },
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "timestamp_sec": {"type": "number", "minimum": 0},
+                        },
+                        "required": ["path"],
+                    },
+                    "description": "Optional list of {path, timestamp_sec?} items for opening videos at specific moments.",
+                },
+                "timestamp_sec": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Optional start timestamp in seconds when opening a video.",
                 },
                 "query": {"type": "string", "description": "Optional query label shown in the viewer header."},
                 "launch_app": {
@@ -415,7 +439,6 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "description": "Set true only if SnapSort is closed and the user agreed to launch SnapSort.",
                 },
             },
-            "required": ["paths"],
         },
     },
     {
@@ -436,6 +459,76 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "max_size": {"type": "integer", "minimum": 64, "maximum": 1024, "default": 1024},
             },
             "required": ["path", "user_confirmed_preview"],
+        },
+    },
+    {
+        "name": "search_videos",
+        "description": (
+            "Search indexed videos for people, actions, or scenes (for example 'Abhishek jumping into the water'). "
+            "Returns matching videos with timestamped moments and detected people."
+        ),
+        "annotations": _READ_ONLY_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "User's natural-language video query verbatim."},
+                "person_name": {"type": "string", "description": "Optional person name filter resolved automatically."},
+                "person_id": {"type": "integer", "description": "Optional face cluster ID filter."},
+                "folder": {"type": "string", "description": "Optional approved folder prefix filter."},
+                "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "get_person_videos",
+        "description": "Get paginated indexed videos containing a person cluster ID with appearance intervals.",
+        "annotations": _READ_ONLY_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "person_id": {"type": "integer", "description": "Face cluster ID from get_library_overview."},
+                "folder": {"type": "string", "description": "Optional approved folder prefix filter."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+            },
+            "required": ["person_id"],
+        },
+    },
+    {
+        "name": "get_video_timeline",
+        "description": "Get duration, scene cuts, person appearance intervals, and optional query hit timestamps for an indexed video.",
+        "annotations": _READ_ONLY_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "video_id": {"type": "integer", "description": "Indexed video ID."},
+                "query": {"type": "string", "description": "Optional query to compute hit timestamps on the timeline."},
+            },
+            "required": ["video_id"],
+        },
+    },
+    {
+        "name": "get_video_keyframe_preview",
+        "description": (
+            "Option 2 (AI image access): Fetch a downscaled EXIF-stripped JPEG preview of a video keyframe ONLY when "
+            "the user explicitly gives permission in this conversation AND allow_previews is enabled in Settings."
+        ),
+        "annotations": _READ_ONLY_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "video_id": {"type": "integer", "description": "Indexed video ID (used if kf_id is not given)."},
+                "kf_id": {"type": "integer", "description": "Keyframe ID from search_videos or get_video_timeline."},
+                "timestamp_sec": {"type": "number", "minimum": 0, "description": "Optional timestamp in seconds to select nearest keyframe."},
+                "user_confirmed_preview": {
+                    "type": "boolean",
+                    "description": "MUST be true ONLY after the user explicitly asked or gave permission in this conversation to view the preview.",
+                },
+                "max_size": {"type": "integer", "minimum": 64, "maximum": 1024, "default": 512},
+            },
+            "required": ["user_confirmed_preview"],
         },
     },
 ]
@@ -564,9 +657,28 @@ def _execute_tool(bridge: SnapSortMCPBridge, name: str, args: dict[str, Any]) ->
 
     if name == "open_in_viewer":
         raw_paths = args.get("paths")
-        if not isinstance(raw_paths, list) or not raw_paths:
-            raise ValueError("paths must be a non-empty list of image paths.")
-        body: dict[str, Any] = {"paths": [str(p) for p in raw_paths[:20]]}
+        raw_items = args.get("items")
+        has_paths = isinstance(raw_paths, list) and len(raw_paths) > 0
+        has_items = isinstance(raw_items, list) and len(raw_items) > 0
+        if not has_paths and not has_items:
+            raise ValueError("paths or items must be a non-empty list.")
+        body: dict[str, Any] = {}
+        if has_paths:
+            body["paths"] = [str(p) for p in raw_paths[:20]]
+        if has_items:
+            clean_items = []
+            for it in raw_items[:20]:
+                if isinstance(it, dict) and it.get("path"):
+                    entry: dict[str, Any] = {"path": str(it["path"])}
+                    if it.get("timestamp_sec") is not None:
+                        entry["timestamp_sec"] = float(it["timestamp_sec"])
+                    clean_items.append(entry)
+            if not clean_items and not has_paths:
+                raise ValueError("items must contain valid objects with path.")
+            if clean_items:
+                body["items"] = clean_items
+        if args.get("timestamp_sec") is not None:
+            body["timestamp_sec"] = float(args["timestamp_sec"])
         if isinstance(args.get("query"), str) and args["query"].strip():
             body["query"] = args["query"].strip()
         data = bridge.request_json("POST", "/api/mcp/viewer/open", json_body=body)
@@ -584,13 +696,86 @@ def _execute_tool(bridge: SnapSortMCPBridge, name: str, args: dict[str, Any]) ->
                 "(then call open_in_viewer with launch_app=true)."
                 if data.get("can_launch_app")
                 else "SnapSort desktop app is currently closed. Ask the user to open SnapSort (or enable "
-                "'Allow Starting SnapSort When Closed' in Settings) so these photos can open in the viewer."
+                "'Allow Starting SnapSort When Closed' in Settings) so these items can open in the viewer."
             )
             out = {**data, "hint": hint}
             return [{"type": "text", "text": json.dumps(out)}], {"count": out.get("count", 0), "status": out["status"]}
         count = data.get("count", 0) if isinstance(data, dict) else 0
         status_val = data.get("status") if isinstance(data, dict) else None
         return [{"type": "text", "text": json.dumps(data)}], {"count": count, "status": status_val}
+
+    if name == "search_videos":
+        params = {
+            "q": str(args["query"]),
+            "limit": min(20, max(1, int(args.get("top_k", 5)))),
+            "offset": max(0, int(args.get("offset", 0))),
+        }
+        if args.get("person_name"):
+            params["person_name"] = str(args["person_name"])
+        if args.get("person_id") is not None:
+            params["person_id"] = int(args["person_id"])
+        if args.get("folder"):
+            params["folder"] = str(args["folder"])
+        qs = urllib.parse.urlencode(params)
+        data = bridge.request_json("GET", f"/api/mcp/videos/search?{qs}")
+        return [{"type": "text", "text": json.dumps(data)}], {"query": params["q"], "count": len(data.get("results", [])) if isinstance(data, dict) else 0}
+
+    if name == "get_person_videos":
+        person_id = int(args["person_id"])
+        params = {
+            "limit": min(20, max(1, int(args.get("limit", 5)))),
+            "offset": max(0, int(args.get("offset", 0))),
+        }
+        if args.get("folder"):
+            params["folder"] = str(args["folder"])
+        qs = urllib.parse.urlencode(params)
+        data = bridge.request_json("GET", f"/api/mcp/faces/{person_id}/videos?{qs}")
+        return [{"type": "text", "text": json.dumps(data)}], {"person_id": person_id, "count": len(data.get("videos", [])) if isinstance(data, dict) else 0}
+
+    if name == "get_video_timeline":
+        video_id = int(args["video_id"])
+        params: dict[str, Any] = {}
+        if isinstance(args.get("query"), str) and args["query"].strip():
+            params["q"] = args["query"].strip()
+        qs = urllib.parse.urlencode(params)
+        suffix = f"?{qs}" if qs else ""
+        data = bridge.request_json("GET", f"/api/mcp/videos/{video_id}/timeline{suffix}")
+        return [{"type": "text", "text": json.dumps(data)}], {"video_id": video_id}
+
+    if name == "get_video_keyframe_preview":
+        if args.get("user_confirmed_preview") is not True:
+            raise RuntimeError(
+                "Permission required: Do not view or open any video frame (via get_video_keyframe_preview or any local "
+                "file-reading tool) until the user explicitly grants permission in this conversation. "
+                "Use open_in_viewer instead to show videos privately in SnapSort."
+            )
+        policy = load_policy(bridge.data_dir)
+        if not policy["allow_previews"]:
+            raise RuntimeError(
+                "Visual previews are disabled in SnapSort Settings. Do NOT open or read this video with any local "
+                "file or vision tool; use open_in_viewer to show the video privately in SnapSort, "
+                "or ask the user to enable 'Allow AI Image Inspection' in Settings."
+            )
+        if args.get("kf_id") is None and args.get("video_id") is None:
+            raise ValueError("Provide kf_id or video_id.")
+        max_size = max(64, min(1024, int(args.get("max_size", 512))))
+        params: dict[str, Any] = {"max_size": max_size}
+        if args.get("kf_id") is not None:
+            params["kf_id"] = int(args["kf_id"])
+        if args.get("video_id") is not None:
+            params["video_id"] = int(args["video_id"])
+        if args.get("timestamp_sec") is not None:
+            params["timestamp_sec"] = float(args["timestamp_sec"])
+        qs = urllib.parse.urlencode(params)
+        status, raw, ctype = bridge.request("GET", f"/api/mcp/video-preview?{qs}")
+        if status >= 400:
+            try:
+                err = json.loads(raw.decode("utf-8", errors="replace")).get("detail", f"HTTP {status}")
+            except ValueError:
+                err = f"HTTP {status}"
+            raise RuntimeError(err)
+        encoded = base64.b64encode(raw).decode("ascii")
+        return [{"type": "image", "data": encoded, "mimeType": ctype.split(";")[0] or "image/jpeg"}], {"kf_id": args.get("kf_id"), "video_id": args.get("video_id"), "bytes": len(raw)}
 
     if name == "get_image_preview":
         if args.get("user_confirmed_preview") is not True:

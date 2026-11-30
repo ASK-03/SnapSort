@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
 import sys
 import time
@@ -13,7 +14,7 @@ from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from PIL import Image, ImageEnhance, ImageOps
 import pillow_heif
 from pydantic import BaseModel, Field
@@ -115,12 +116,13 @@ async def _watchdog_loop(app_instance: FastAPI) -> None:
                     )
                     app_instance.state.desktop_attached = False
                     app_instance.state.desktop_pid = None
-                    if ctrl is not None and ctrl.is_scanning:
+                    is_busy = bool(ctrl and (ctrl.is_scanning or ctrl.video_manager.is_indexing))
+                    if is_busy:
                         app_instance.state.mode = "headless"
                         _publish_runtime_if_needed(app_instance)
 
             if not app_instance.state.desktop_attached:
-                is_scanning = bool(ctrl and ctrl.is_scanning)
+                is_scanning = bool(ctrl and (ctrl.is_scanning or ctrl.video_manager.is_indexing))
                 idle_elapsed = time.monotonic() - app_instance.state.last_activity_ts
                 if not is_scanning and idle_elapsed >= app_instance.state.idle_timeout:
                     logger.info("Headless idle timeout (%ds) reached; shutting down", app_instance.state.idle_timeout)
@@ -211,10 +213,14 @@ async def security_middleware(request: Request, call_next):
     ):
         expected = getattr(app.state, "token", None)
         auth_header = request.headers.get("authorization") or ""
-        if not expected or not auth_header.startswith("Bearer "):
-            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
-        supplied = auth_header[7:]
-        if not hmac.compare_digest(supplied, expected):
+        token_param = request.query_params.get("token") or ""
+        supplied = None
+        if auth_header.startswith("Bearer "):
+            supplied = auth_header[7:]
+        elif token_param:
+            supplied = token_param
+
+        if not expected or not supplied or not hmac.compare_digest(supplied, expected):
             return JSONResponse({"detail": "Unauthorized"}, status_code=401)
 
         now = time.monotonic()
@@ -254,8 +260,15 @@ class McpScanRequest(BaseModel):
     wait_seconds: float = 0.0
 
 
+class McpViewerItem(BaseModel):
+    path: str
+    timestamp_sec: float | None = None
+
+
 class McpViewerOpenRequest(BaseModel):
-    paths: list[str]
+    paths: list[str] | None = None
+    items: list[McpViewerItem] | None = None
+    timestamp_sec: float | None = None
     query: str | None = None
 
 
@@ -360,6 +373,7 @@ async def get_progress(scan_id: str | None = None):
         "pending_tasks": ctrl.pending_tasks,
         "active_scan_id": ctrl.active_job_id,
         "job": job,
+        "video_indexing": ctrl.video_manager.get_progress(),
     }
 
 
@@ -371,6 +385,7 @@ async def get_stats():
     return {
         **stats,
         "indexing_in_progress": ctrl.is_scanning,
+        "video_indexing_in_progress": ctrl.video_manager.is_indexing,
         "active_scan_id": ctrl.active_job_id,
     }
 
@@ -752,6 +767,7 @@ async def get_faces(name: str | None = None, limit: int | None = None, offset: i
         name_filter=name,
         limit=clamped_limit,
         offset=max(0, offset),
+        include_video_counts=True,
     )
     return {"faces": faces}
 
@@ -849,8 +865,23 @@ async def search_images(
         if not ctrl.db.face_exists(resolved_person_id):
             raise HTTPException(status_code=404, detail=f"Unknown face cluster ID: {person_id}")
     elif person_name and person_name.strip():
-        matches = ctrl.db.get_all_faces_with_counts(name_filter=person_name.strip(), limit=20)
+        clean_pname = person_name.strip()
+        matches = ctrl.db.get_all_faces_with_counts(name_filter=clean_pname, limit=20)
         if not matches:
+            alias_fids: list[int] = []
+            for fid, alias in ctrl.db.get_all_person_aliases():
+                if alias and alias.strip().lower() == clean_pname.lower():
+                    cid, _ = ctrl.db.resolve_face_id(fid)
+                    if cid not in alias_fids:
+                        alias_fids.append(cid)
+            if len(alias_fids) == 1:
+                resolved_person_id = alias_fids[0]
+            elif len(alias_fids) > 1:
+                matches = [
+                    {"id": cid, "name": ctrl.db.get_face_name(cid) or f"Person {cid}"}
+                    for cid in alias_fids
+                ]
+        if not matches and resolved_person_id is None:
             if not include_meta:
                 return []
             return {
@@ -862,7 +893,7 @@ async def search_images(
                 "has_more": False,
                 "status": "person_not_found",
                 "hint": (
-                    f"No indexed person matches '{person_name.strip()}'. "
+                    f"No indexed person matches '{clean_pname}'. "
                     "Ask the user to name them in SnapSort's People view."
                 ),
                 "preview_options": preview_options,
@@ -880,12 +911,13 @@ async def search_images(
                 "status": "disambiguation_required",
                 "matching_people": matches,
                 "hint": (
-                    f"Multiple named face clusters match '{person_name.strip()}'. "
+                    f"Multiple named face clusters match '{clean_pname}'. "
                     "Ask the user which person_id to search."
                 ),
                 "preview_options": preview_options,
             }
-        resolved_person_id = matches[0]["id"]
+        if resolved_person_id is None:
+            resolved_person_id = matches[0]["id"]
 
     if min_score is not None:
         effective_min = max(0.0, min(1.0, float(min_score)))
@@ -947,6 +979,144 @@ async def search_images(
     }
 
 
+class AddAliasRequest(BaseModel):
+    alias: str
+
+
+@app.get("/api/videos")
+async def get_videos(offset: int = 0, limit: int = 50):
+    """Fetch paginated list of indexed videos."""
+    ctrl = controller()
+    safe_offset = max(0, int(offset))
+    safe_limit = max(1, min(100, int(limit)))
+    videos = ctrl.db.get_all_videos_paginated(offset=safe_offset, limit=safe_limit)
+    total = ctrl.db.count_videos()
+    return {
+        "videos": videos,
+        "total": total,
+        "offset": safe_offset,
+        "limit": safe_limit,
+    }
+
+
+@app.get("/api/videos/search")
+async def search_videos(
+    q: str = "",
+    person_id: int | None = None,
+    limit: int = 20,
+    offset: int = 0,
+    min_score: float = 0.20,
+):
+    """Search videos using natural language query, person filter, or combination."""
+    ctrl = controller()
+    safe_offset = max(0, int(offset))
+    safe_limit = max(1, min(50, int(limit)))
+    results = ctrl.video_search_engine.search(
+        query=q,
+        person_filter=person_id,
+        top_k=safe_limit,
+        min_score=min_score,
+        offset=safe_offset,
+    )
+    return results
+
+
+@app.get("/api/videos/{video_id}/timeline")
+async def get_video_timeline(video_id: int, q: str | None = None):
+    """Fetch complete timeline payload for a video in the in-app viewer."""
+    ctrl = controller()
+    timeline = ctrl.video_search_engine.build_video_timeline(video_id=video_id, query=q)
+    if not timeline or not timeline.get("video"):
+        raise HTTPException(status_code=404, detail="Video not found")
+    return timeline
+
+
+@app.get("/api/videos/{video_id}/faces")
+async def get_video_faces(video_id: int):
+    """Fetch all persons detected in a video and their appearance intervals."""
+    ctrl = controller()
+    video = ctrl.db.get_video(video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+    people = ctrl.db.get_people_in_video(video_id)
+    return {"video_id": video_id, "people": people}
+
+
+@app.get("/api/faces/{face_id}/videos")
+async def get_videos_for_face(face_id: int, offset: int = 0, limit: int = 50):
+    """Fetch videos where a specific person appears."""
+    ctrl = controller()
+    safe_offset = max(0, int(offset))
+    safe_limit = max(1, min(100, int(limit)))
+    videos = ctrl.db.get_videos_for_person(face_id, offset=safe_offset, limit=safe_limit)
+    return {"face_id": face_id, "videos": videos}
+
+
+@app.get("/api/faces/{face_id}/aliases")
+async def get_face_aliases(face_id: int):
+    """Get all aliases for a person."""
+    ctrl = controller()
+    aliases = ctrl.db.get_person_aliases(face_id)
+    return {"face_id": face_id, "aliases": aliases}
+
+
+@app.post("/api/faces/{face_id}/aliases")
+async def add_face_alias(face_id: int, req: AddAliasRequest):
+    """Add a new alias (nickname, relationship) for a person."""
+    ctrl = controller()
+    alias = req.alias.strip()
+    if not alias:
+        raise HTTPException(status_code=400, detail="Alias cannot be empty")
+    ctrl.db.add_person_alias(face_id, alias)
+    aliases = ctrl.db.get_person_aliases(face_id)
+    return {"status": "ok", "face_id": face_id, "aliases": aliases}
+
+
+class VideoSettingsRequest(BaseModel):
+    tiny_faces_mode: bool | None = None
+    owner_face_id: int | None = None
+    clear_owner: bool = False
+
+
+@app.get("/api/settings/video")
+async def get_video_settings():
+    """Get persisted video indexing settings (tiny_faces_mode, owner_face_id)."""
+    return controller().get_video_settings()
+
+
+@app.put("/api/settings/video")
+async def update_video_settings(req: VideoSettingsRequest):
+    """Persist video indexing settings and sync owner 'me'/'my' aliases."""
+    ctrl = controller()
+    if req.owner_face_id is not None and not req.clear_owner:
+        cid, _ = ctrl.db.resolve_face_id(req.owner_face_id)
+        if not ctrl.db.face_exists(cid):
+            raise HTTPException(status_code=404, detail=f"Unknown face cluster ID: {req.owner_face_id}")
+    return ctrl.update_video_settings(
+        tiny_faces_mode=req.tiny_faces_mode,
+        owner_face_id=req.owner_face_id,
+        clear_owner=req.clear_owner,
+    )
+
+
+@app.post("/api/videos/{video_id}/proxy")
+async def request_video_proxy(video_id: int):
+    """Enqueue background 720p H.264 proxy transcoding for browser playback fallback."""
+    ctrl = controller()
+    if not ctrl.db.get_video(video_id):
+        raise HTTPException(status_code=404, detail="Video not found")
+    return ctrl.video_manager.enqueue_proxy(video_id)
+
+
+@app.get("/api/videos/{video_id}/proxy")
+async def get_video_proxy_status(video_id: int):
+    """Check status of H.264 proxy transcoding for a video."""
+    ctrl = controller()
+    if not ctrl.db.get_video(video_id):
+        raise HTTPException(status_code=404, detail="Video not found")
+    return ctrl.video_manager.get_proxy_status(video_id)
+
+
 def _resolve_indexed_path(path: str) -> str:
     """Confirm 'path' is already known to the DB and exists on disk before serving."""
     db = controller().db
@@ -957,6 +1127,22 @@ def _resolve_indexed_path(path: str) -> str:
             raise HTTPException(status_code=404, detail="File unavailable (moved or drive not mounted)")
         return candidate
     raise HTTPException(status_code=404, detail="Image not found")
+
+
+def _resolve_indexed_media(path: str) -> tuple[str, Literal["image", "video"], int | None]:
+    """Resolve an indexed image or video path and verify it exists on disk."""
+    db = controller().db
+    for candidate in (path, os.path.realpath(path)):
+        if db.get_image_id(candidate) is not None:
+            if not os.path.exists(candidate):
+                raise HTTPException(status_code=404, detail="File unavailable (moved or drive not mounted)")
+            return candidate, "image", None
+        vid = db.get_video_by_path(candidate)
+        if vid is not None:
+            if not os.path.exists(candidate):
+                raise HTTPException(status_code=404, detail="File unavailable (moved or drive not mounted)")
+            return candidate, "video", int(vid["id"])
+    raise HTTPException(status_code=404, detail="Media file not found")
 
 
 _BROWSER_UNSAFE_EXTS = (".heic", ".heif", ".tif", ".tiff")
@@ -1010,6 +1196,100 @@ async def serve_thumbnail(face_id: int):
     return FileResponse(path)
 
 
+def range_requests_response(
+    file_path: str, range_header: str | None, content_type: str = "video/mp4"
+) -> Response:
+    """Serve a file supporting HTTP Range requests (206 Partial Content)."""
+    file_size = os.path.getsize(file_path)
+    if not range_header:
+        return FileResponse(file_path, media_type=content_type)
+
+    range_match = re.match(r"bytes=(\d+)-(\d+)?", range_header.strip())
+    if not range_match:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+
+    start = int(range_match.group(1))
+    end = int(range_match.group(2)) if range_match.group(2) else file_size - 1
+    if start >= file_size or end >= file_size or start > end:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+
+    chunk_size = end - start + 1
+
+    def iterfile():
+        with open(file_path, "rb") as f:
+            f.seek(start)
+            remaining = chunk_size
+            while remaining > 0:
+                read_len = min(64 * 1024, remaining)
+                data = f.read(read_len)
+                if not data:
+                    break
+                remaining -= len(data)
+                yield data
+
+    headers = {
+        "Content-Range": f"bytes {start}-{end}/{file_size}",
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(chunk_size),
+        "Content-Type": content_type,
+    }
+    return StreamingResponse(iterfile(), status_code=206, headers=headers)
+
+
+@app.get("/media/video/{video_id}")
+async def serve_video(video_id: int, request: Request, proxy: bool = False):
+    """Serve video content with HTTP 206 Range streaming support for HTML5 video seeking."""
+    ctrl = controller()
+    video = ctrl.db.get_video(video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    target_path = video["path"]
+    if proxy and video.get("proxy_path") and os.path.exists(video["proxy_path"]):
+        target_path = video["proxy_path"]
+    elif not os.path.exists(target_path) and video.get("proxy_path") and os.path.exists(video["proxy_path"]):
+        target_path = video["proxy_path"]
+
+    if not os.path.exists(target_path):
+        raise HTTPException(status_code=404, detail="Video file not found on disk")
+
+    ext = os.path.splitext(target_path)[1].lower()
+    content_type = "video/webm" if ext == ".webm" else "video/mp4"
+    range_header = request.headers.get("range")
+    return range_requests_response(target_path, range_header, content_type=content_type)
+
+
+@app.get("/media/video-thumb/{kf_id}")
+async def serve_video_keyframe_thumb(kf_id: int):
+    """Serve keyframe thumbnail image."""
+    ctrl = controller()
+    kf = ctrl.db.get_video_keyframe(kf_id)
+    if not kf or not kf.get("thumb_path") or not os.path.exists(kf["thumb_path"]):
+        raise HTTPException(status_code=404, detail="Keyframe thumbnail not found")
+    return FileResponse(kf["thumb_path"], media_type="image/jpeg")
+
+
+@app.get("/media/video-cover/{video_id}")
+async def serve_video_cover(video_id: int):
+    """Serve cover thumbnail for a video."""
+    ctrl = controller()
+    video = ctrl.db.get_video(video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    thumb = video.get("thumb_path")
+    if not thumb or not os.path.exists(thumb):
+        kfs = ctrl.db.get_video_keyframes(video_id)
+        for k in kfs:
+            if k.get("thumb_path") and os.path.exists(k["thumb_path"]):
+                thumb = k["thumb_path"]
+                break
+
+    if not thumb or not os.path.exists(thumb):
+        raise HTTPException(status_code=404, detail="Video cover not found")
+    return FileResponse(thumb, media_type="image/jpeg")
+
+
 # ---------------------------------------------------------------------------
 # MCP Policy-Gated Endpoints
 # ---------------------------------------------------------------------------
@@ -1021,6 +1301,33 @@ def _require_mcp_policy() -> dict:
     if app.state.mode == "headless" and not policy["headless_enabled"]:
         raise HTTPException(status_code=403, detail="Headless MCP access is disabled in Settings")
     return policy
+
+
+def _preview_options_from_policy(policy: dict) -> dict:
+    return {
+        "can_open_in_viewer": bool(policy["allow_viewer_open"]),
+        "desktop_running": bool(app.state.desktop_attached),
+        "can_launch_app": bool(policy["allow_launch_desktop"]),
+        "can_fetch_preview": bool(policy["allow_previews"]),
+        "max_preview_images": int(policy["max_preview_images"]),
+    }
+
+
+def _enforce_preview_rate_limit(policy: dict) -> None:
+    max_preview = int(policy["max_preview_images"])
+    now = time.monotonic()
+    recent = [t for t in app.state.preview_timestamps if (now - t) < 60.0]
+    if len(recent) >= max_preview:
+        app.state.preview_timestamps = recent
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Preview limit reached (max {max_preview} images). Use open_in_viewer to show "
+                "photos privately in SnapSort, or wait before requesting more."
+            ),
+        )
+    recent.append(now)
+    app.state.preview_timestamps = recent
 
 
 def _folder_has_supported_files(folder: str) -> bool:
@@ -1036,18 +1343,35 @@ def _folder_has_supported_files(folder: str) -> bool:
     return False
 
 
+def _folder_has_supported_videos(folder: str) -> bool:
+    """Return True as soon as one supported video file is found under folder."""
+    from controller import Controller
+
+    if not os.path.isdir(folder):
+        return False
+    for _, _, files in os.walk(folder):
+        for fn in files:
+            if fn.lower().endswith(Controller.SUPPORTED_VIDEO_EXTENSIONS):
+                return True
+    return False
+
+
 async def _build_approved_folders_payload(policy: dict, ctrl) -> dict:
     """Inspect user-approved roots and compute folder statuses + actionable guidance."""
     folders = []
     for root in policy["approved_roots"]:
         exists = os.path.isdir(root)
-        indexed = ctrl.db.count_images_in_folder(root)
-        has_files = indexed > 0 or (exists and await asyncio.to_thread(_folder_has_supported_files, root))
+        indexed_images = ctrl.db.count_images_in_folder(root)
+        indexed_videos = ctrl.db.count_videos_in_folder(root)
+        has_images = indexed_images > 0 or (exists and await asyncio.to_thread(_folder_has_supported_files, root))
+        has_videos = indexed_videos > 0 or (exists and await asyncio.to_thread(_folder_has_supported_videos, root))
+        has_files = has_images or has_videos
+        total_indexed = indexed_images + indexed_videos
         if not exists:
             folder_status = "folder_unavailable"
-        elif not has_files and indexed == 0:
+        elif not has_files and total_indexed == 0:
             folder_status = "empty_folder"
-        elif indexed == 0 and has_files:
+        elif total_indexed == 0 and has_files:
             folder_status = "needs_scan" if policy["allow_agent_scan"] else "needs_user_scan"
         else:
             folder_status = "ready"
@@ -1055,8 +1379,10 @@ async def _build_approved_folders_payload(policy: dict, ctrl) -> dict:
             {
                 "path": root,
                 "exists": exists,
-                "indexed_images": indexed,
+                "indexed_images": indexed_images,
+                "indexed_videos": indexed_videos,
                 "has_supported_files": has_files,
+                "has_supported_videos": has_videos,
                 "status": folder_status,
             }
         )
@@ -1070,19 +1396,19 @@ async def _build_approved_folders_payload(policy: dict, ctrl) -> dict:
     elif all(f["status"] in ("empty_folder", "folder_unavailable") for f in folders):
         top_status = "no_images_in_approved_folders"
         action_required = (
-            "The approved folder(s) contain no supported photos (or are unavailable). "
-            "Stop retrying and tell the user to add photos or approve a folder with photos in SnapSort Settings -> Approved Folders."
+            "The approved folder(s) contain no supported photos or videos (or are unavailable). "
+            "Stop retrying and tell the user to add media or approve a folder with media in SnapSort Settings -> Approved Folders."
         )
-    elif all(f["indexed_images"] == 0 for f in folders) and any(f["status"] == "needs_user_scan" for f in folders):
+    elif all((f["indexed_images"] + f["indexed_videos"]) == 0 for f in folders) and any(f["status"] == "needs_user_scan" for f in folders):
         top_status = "needs_user_scan"
         action_required = (
-            "Approved folders contain unindexed photos, but Agent Folder Scanning is disabled. "
+            "Approved folders contain unindexed media, but Agent Folder Scanning is disabled. "
             "Tell the user to scan the folder in SnapSort or enable 'Allow Agent Folder Scanning' in Settings."
         )
-    elif all(f["indexed_images"] == 0 for f in folders) and any(f["status"] == "needs_scan" for f in folders):
+    elif all((f["indexed_images"] + f["indexed_videos"]) == 0 for f in folders) and any(f["status"] == "needs_scan" for f in folders):
         top_status = "needs_scan"
         action_required = (
-            "Approved folders contain unindexed photos. Call scan_folder on an approved root to index them."
+            "Approved folders contain unindexed media. Call scan_folder on an approved root to index them."
         )
     else:
         top_status = "ok"
@@ -1122,6 +1448,7 @@ async def mcp_overview(
         name_filter=name_filter,
         limit=clamped_people + 1,
         offset=safe_offset,
+        include_video_counts=True,
     )
     has_more_people = len(people_rows) > clamped_people
     return {
@@ -1130,6 +1457,8 @@ async def mcp_overview(
         "stats": {
             "photos": stats["photos"],
             "people": stats["people"],
+            "videos": stats["videos"],
+            "indexed_videos": stats["indexed_videos"],
             "indexing_in_progress": ctrl.is_scanning,
         },
         "folders": folders_payload["folders"],
@@ -1208,11 +1537,13 @@ async def mcp_scan_folder(req: McpScanRequest):
 
     ctrl = controller()
     max_cap = policy["max_headless_scan_images"] if app.state.mode == "headless" else None
+    max_video_cap = policy["max_headless_scan_videos"] if app.state.mode == "headless" else None
     job = await asyncio.to_thread(
         ctrl.enqueue_scan,
         real_folder,
         approved_roots=policy["approved_roots"],
         max_new_images=max_cap,
+        max_new_videos=max_video_cap,
     )
     if job.get("error") and job.get("status") != "failed":
         raise HTTPException(status_code=400, detail=job["error"])
@@ -1228,26 +1559,54 @@ async def mcp_open_viewer(req: McpViewerOpenRequest):
     if not policy["allow_viewer_open"]:
         raise HTTPException(status_code=403, detail="Opening SnapSort viewer is disabled in Settings")
 
-    raw_paths = req.paths or []
-    if not raw_paths:
-        raise HTTPException(status_code=400, detail="Provide at least 1 image path to open in viewer")
-    if len(raw_paths) > 20:
-        raise HTTPException(status_code=400, detail="Cannot open more than 20 images in the viewer at once")
+    raw_entries: list[tuple[str, float | None]] = []
+    if req.items:
+        for item in req.items:
+            ts = item.timestamp_sec if item.timestamp_sec is not None else req.timestamp_sec
+            raw_entries.append((item.path, ts))
+    elif req.paths:
+        for p in req.paths:
+            raw_entries.append((p, req.timestamp_sec))
+
+    if not raw_entries:
+        raise HTTPException(status_code=400, detail="Provide at least 1 media path or item to open in viewer")
+    if len(raw_entries) > 20:
+        raise HTTPException(status_code=400, detail="Cannot open more than 20 media items in the viewer at once")
 
     valid_paths: list[str] = []
-    seen: set[str] = set()
-    for p in raw_paths:
-        real_p = _resolve_indexed_path(p)
+    valid_items: list[dict] = []
+    seen_paths: set[str] = set()
+    seen_entries: set[tuple[str, float | None]] = set()
+    for p, ts in raw_entries:
+        if ts is not None and float(ts) < 0:
+            raise HTTPException(status_code=400, detail="timestamp_sec must be >= 0")
+        real_p, media_type, video_id = _resolve_indexed_media(p)
         if policy["approved_roots"] and not is_path_within_approved_roots(real_p, policy["approved_roots"]):
-            raise HTTPException(status_code=403, detail="Image is outside approved library roots")
-        if real_p not in seen:
-            seen.add(real_p)
+            raise HTTPException(status_code=403, detail="Media file is outside approved library roots")
+        ts_val = round(float(ts), 3) if ts is not None else None
+        key = (real_p, ts_val)
+        if key in seen_entries:
+            continue
+        seen_entries.add(key)
+        if real_p not in seen_paths:
+            seen_paths.add(real_p)
             valid_paths.append(real_p)
+        valid_items.append(
+            {
+                "path": real_p,
+                "media_type": media_type,
+                "video_id": video_id,
+                "timestamp_sec": ts_val,
+            }
+        )
 
     clean_query = req.query.strip() if isinstance(req.query, str) and req.query.strip() else None
+    first_ts = valid_items[0]["timestamp_sec"] if valid_items else None
     app.state.viewer_request = {
         "id": str(uuid.uuid4()),
         "paths": valid_paths,
+        "items": valid_items,
+        "timestamp_sec": first_ts,
         "query": clean_query,
         "created_at": time.time(),
     }
@@ -1256,8 +1615,10 @@ async def mcp_open_viewer(req: McpViewerOpenRequest):
         "status": "opened" if desktop_running else "app_not_running",
         "desktop_running": desktop_running,
         "can_launch_app": bool(policy["allow_launch_desktop"]),
-        "count": len(valid_paths),
+        "count": len(valid_items),
         "paths": valid_paths,
+        "items": valid_items,
+        "timestamp_sec": first_ts,
     }
 
 
@@ -1275,20 +1636,7 @@ async def mcp_preview(path: str, max_size: int = 1024):
     if not policy["allow_previews"]:
         raise HTTPException(status_code=403, detail="Visual previews are disabled in Settings")
 
-    max_preview = int(policy["max_preview_images"])
-    now = time.monotonic()
-    recent = [t for t in app.state.preview_timestamps if (now - t) < 60.0]
-    if len(recent) >= max_preview:
-        app.state.preview_timestamps = recent
-        raise HTTPException(
-            status_code=429,
-            detail=(
-                f"Preview limit reached (max {max_preview} images). Use open_in_viewer to show "
-                "photos privately in SnapSort, or wait before requesting more."
-            ),
-        )
-    recent.append(now)
-    app.state.preview_timestamps = recent
+    _enforce_preview_rate_limit(policy)
 
     real_path = _resolve_indexed_path(path)
     if policy["approved_roots"] and not is_path_within_approved_roots(real_path, policy["approved_roots"]):
@@ -1303,6 +1651,306 @@ async def mcp_preview(path: str, max_size: int = 1024):
     except Exception as exc:
         logger.error("MCP preview failed for %s: %s", real_path, exc)
         raise HTTPException(status_code=422, detail="Could not generate preview")
+
+
+def _extract_video_frame_preview(video_path: str, timestamp_sec: float, size: int) -> str:
+    """Decode a single frame near timestamp_sec via PyAV and save an EXIF-stripped JPEG."""
+    import av
+
+    mtime = os.path.getmtime(video_path)
+    cache_dir = _preview_cache_dir()
+    key = hashlib.sha1(f"vframe:{video_path}:{mtime}:{round(timestamp_sec, 2)}:{size}".encode()).hexdigest()
+    cache_path = os.path.join(cache_dir, f"{key}.jpg")
+    if os.path.exists(cache_path):
+        return cache_path
+
+    with av.open(video_path) as container:
+        v_streams = [s for s in container.streams if s.type == "video"]
+        if not v_streams:
+            raise ValueError("No video stream")
+        stream = v_streams[0]
+        if timestamp_sec > 0 and stream.time_base:
+            pts_target = int(timestamp_sec / float(stream.time_base))
+            container.seek(max(0, pts_target), stream=stream, backward=True)
+        for frame in container.decode(video=0):
+            img = frame.to_image()
+            img.thumbnail((size, size))
+            tmp_path = f"{cache_path}.tmp-{os.getpid()}"
+            img.convert("RGB").save(tmp_path, format="JPEG", quality=75)
+            os.replace(tmp_path, cache_path)
+            return cache_path
+    raise ValueError("Could not decode video frame")
+
+
+@app.get("/api/mcp/videos/search")
+async def mcp_search_videos(
+    q: str,
+    person_name: str | None = None,
+    person_id: int | None = None,
+    folder: str | None = None,
+    limit: int = 5,
+    offset: int = 0,
+    min_score: float = 0.20,
+):
+    """Policy- and approved-roots-gated video search for MCP clients."""
+    policy = _require_mcp_policy()
+    if folder and folder.strip() and policy["approved_roots"]:
+        if not is_path_within_approved_roots(folder.strip(), policy["approved_roots"]):
+            raise HTTPException(status_code=403, detail="Folder is not within user-approved library roots")
+
+    ctrl = controller()
+    safe_offset = max(0, int(offset))
+    clamped_limit = max(1, min(20, int(limit)))
+    preview_options = _preview_options_from_policy(policy)
+
+    resolved_person_id = None
+    if person_id is not None:
+        resolved_person_id, _ = ctrl.db.resolve_face_id(person_id)
+        if not ctrl.db.face_exists(resolved_person_id):
+            raise HTTPException(status_code=404, detail=f"Unknown face cluster ID: {person_id}")
+    elif person_name and person_name.strip():
+        matches = ctrl.db.get_all_faces_with_counts(name_filter=person_name.strip(), limit=20)
+        if not matches:
+            return {
+                "query": q,
+                "mode": "person_not_found",
+                "results": [],
+                "returned": 0,
+                "total_matches": 0,
+                "offset": safe_offset,
+                "has_more": False,
+                "status": "person_not_found",
+                "hint": (
+                    f"No indexed person matches '{person_name.strip()}'. "
+                    "Ask the user to name them in SnapSort's People view."
+                ),
+                "preview_options": preview_options,
+            }
+        if len(matches) > 1:
+            return {
+                "query": q,
+                "mode": "disambiguation_required",
+                "results": [],
+                "returned": 0,
+                "total_matches": 0,
+                "offset": safe_offset,
+                "has_more": False,
+                "status": "disambiguation_required",
+                "matching_people": matches,
+                "hint": (
+                    f"Multiple named face clusters match '{person_name.strip()}'. "
+                    "Ask the user which person_id to search."
+                ),
+                "preview_options": preview_options,
+            }
+        resolved_person_id = matches[0]["id"]
+
+    effective_min = max(0.0, min(1.0, float(min_score)))
+    approved_roots = policy["approved_roots"] or None
+    search_res = await asyncio.to_thread(
+        ctrl.video_search_engine.search,
+        q,
+        person_filter=resolved_person_id,
+        top_k=clamped_limit,
+        min_score=effective_min,
+        offset=safe_offset,
+        folder=folder,
+        approved_roots=approved_roots,
+    )
+
+    items = []
+    for v in search_res.get("videos", []):
+        items.append(
+            {
+                "video_id": v["id"],
+                "path": v["path"],
+                "filename": v["filename"],
+                "duration": v["duration"],
+                "score": v["score"],
+                "moments": [
+                    {
+                        "start_sec": m["start_sec"],
+                        "end_sec": m["end_sec"],
+                        "best_timestamp": m["best_timestamp"],
+                        "score": m["score"],
+                        "kf_id": m.get("kf_id"),
+                    }
+                    for m in v.get("moments", [])
+                ],
+                "people": [
+                    {
+                        "face_id": p["face_id"],
+                        "name": p["name"],
+                        "total_sec": p["total_sec"],
+                    }
+                    for p in v.get("people", [])
+                ],
+            }
+        )
+
+    total_matches = int(search_res.get("total_matches", len(items)))
+    stats = ctrl.db.get_stats()
+    status = "ok"
+    hint: str | None = None
+    if not items:
+        if stats["videos"] == 0 or stats["indexed_videos"] == 0:
+            status = "empty_library"
+            hint = (
+                "No indexed videos are searchable yet. Call get_library_overview once to inspect "
+                "folder status or ask the user to scan a folder in SnapSort."
+            )
+        else:
+            status = "no_matches"
+            hint = "No matching video moments were found. Do not loop over rephrased queries—report this to the user."
+
+    return {
+        "query": q,
+        "mode": search_res.get("mode", "scene_only"),
+        "results": items,
+        "returned": len(items),
+        "total_matches": total_matches,
+        "offset": safe_offset,
+        "has_more": (safe_offset + len(items)) < total_matches,
+        "status": status,
+        "hint": hint,
+        "preview_options": preview_options,
+    }
+
+
+@app.get("/api/mcp/faces/{face_id}/videos")
+async def mcp_get_videos_for_face(
+    face_id: int,
+    folder: str | None = None,
+    limit: int = 5,
+    offset: int = 0,
+):
+    """Policy- and approved-roots-gated person video listing for MCP clients."""
+    policy = _require_mcp_policy()
+    if folder and folder.strip() and policy["approved_roots"]:
+        if not is_path_within_approved_roots(folder.strip(), policy["approved_roots"]):
+            raise HTTPException(status_code=403, detail="Folder is not within user-approved library roots")
+
+    ctrl = controller()
+    canonical_id, _ = ctrl.db.resolve_face_id(face_id)
+    if not ctrl.db.face_exists(canonical_id):
+        raise HTTPException(status_code=404, detail=f"Unknown face cluster ID: {face_id}")
+
+    safe_offset = max(0, int(offset))
+    clamped_limit = max(1, min(20, int(limit)))
+    all_videos = ctrl.db.get_videos_for_person(
+        canonical_id,
+        offset=0,
+        limit=100000,
+        folder=folder,
+    )
+    if policy["approved_roots"]:
+        all_videos = [
+            v for v in all_videos if is_path_within_approved_roots(v["path"], policy["approved_roots"])
+        ]
+
+    total = len(all_videos)
+    page_videos = [
+        {
+            "video_id": v["id"],
+            "path": v["path"],
+            "filename": v["filename"],
+            "duration": v["duration"],
+            "total_sec": v["total_sec"],
+            "intervals": v["intervals"],
+        }
+        for v in all_videos[safe_offset : safe_offset + clamped_limit]
+    ]
+    return {
+        "face_id": canonical_id,
+        "name": ctrl.db.get_face_name(canonical_id),
+        "videos": page_videos,
+        "returned": len(page_videos),
+        "total": total,
+        "offset": safe_offset,
+        "has_more": (safe_offset + len(page_videos)) < total,
+        "preview_options": _preview_options_from_policy(policy),
+    }
+
+
+@app.get("/api/mcp/videos/{video_id}/timeline")
+async def mcp_get_video_timeline(video_id: int, q: str | None = None):
+    """Policy- and approved-roots-gated video timeline endpoint for MCP clients."""
+    policy = _require_mcp_policy()
+    ctrl = controller()
+    video = ctrl.db.get_video(video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+    if policy["approved_roots"] and not is_path_within_approved_roots(video["path"], policy["approved_roots"]):
+        raise HTTPException(status_code=403, detail="Video is outside approved library roots")
+    timeline = await asyncio.to_thread(ctrl.video_search_engine.build_video_timeline, video_id, q)
+    if not timeline or not timeline.get("video"):
+        raise HTTPException(status_code=404, detail="Video not found")
+    return timeline
+
+
+@app.get("/api/mcp/video-preview")
+async def mcp_video_preview(
+    video_id: int | None = None,
+    kf_id: int | None = None,
+    timestamp_sec: float | None = None,
+    max_size: int = 512,
+):
+    """Serve a downscaled EXIF-stripped JPEG preview for a video keyframe under strict policy gates."""
+    policy = _require_mcp_policy()
+    if not policy["allow_previews"]:
+        raise HTTPException(status_code=403, detail="Visual previews are disabled in Settings")
+
+    _enforce_preview_rate_limit(policy)
+
+    ctrl = controller()
+    kf = None
+    video = None
+    if kf_id is not None:
+        kf = ctrl.db.get_video_keyframe(kf_id)
+        if not kf:
+            raise HTTPException(status_code=404, detail="Video keyframe not found")
+        video = ctrl.db.get_video(kf["video_id"])
+    elif video_id is not None:
+        video = ctrl.db.get_video(video_id)
+        if not video:
+            raise HTTPException(status_code=404, detail="Video not found")
+        kfs = ctrl.db.get_video_keyframes(video_id)
+        if kfs:
+            if timestamp_sec is not None:
+                kf = min(kfs, key=lambda k: abs(float(k["t"]) - float(timestamp_sec)))
+            else:
+                kf = kfs[0]
+    else:
+        raise HTTPException(status_code=400, detail="Provide kf_id or video_id")
+
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+    if policy["approved_roots"] and not is_path_within_approved_roots(video["path"], policy["approved_roots"]):
+        raise HTTPException(status_code=403, detail="Video is outside approved library roots")
+
+    size = max(64, min(1024, int(max_size)))
+    source_thumb = None
+    if kf and kf.get("thumb_path") and os.path.exists(kf["thumb_path"]):
+        source_thumb = kf["thumb_path"]
+    elif video.get("thumb_path") and os.path.exists(video["thumb_path"]):
+        source_thumb = video["thumb_path"]
+
+    try:
+        if source_thumb:
+            cache_path = await asyncio.to_thread(generate_preview, source_thumb, size)
+            if os.path.getsize(cache_path) > 2 * 1024 * 1024:
+                cache_path = await asyncio.to_thread(generate_preview, source_thumb, min(512, size))
+        elif os.path.exists(video["path"]):
+            target_t = float(timestamp_sec) if timestamp_sec is not None else (float(kf["t"]) if kf else 0.0)
+            cache_path = await asyncio.to_thread(_extract_video_frame_preview, video["path"], target_t, size)
+        else:
+            raise HTTPException(status_code=404, detail="No keyframe thumbnail or video file available for preview")
+        return FileResponse(cache_path, media_type="image/jpeg")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("MCP video preview failed for video_id=%s kf_id=%s: %s", video_id, kf_id, exc)
+        raise HTTPException(status_code=422, detail="Could not generate video preview")
 
 
 @app.get("/api/mcp/audit")

@@ -8,12 +8,22 @@ export interface McpPolicy {
   allow_previews: boolean;
   max_preview_images: number;
   max_headless_scan_images: number;
+  max_headless_scan_videos: number;
   approved_roots: string[];
+}
+
+export interface McpViewerItem {
+  path: string;
+  media_type?: 'image' | 'video';
+  video_id?: number | null;
+  timestamp_sec?: number | null;
 }
 
 export interface McpViewerRequest {
   id: string;
   paths: string[];
+  items?: McpViewerItem[];
+  timestamp_sec?: number | null;
   query?: string | null;
 }
 

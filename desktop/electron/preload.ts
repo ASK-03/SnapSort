@@ -24,8 +24,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
   disconnectMcpClient: (clientId: string) => ipcRenderer.invoke('mcp:disconnectClient', clientId),
   getMcpAuditLog: () => ipcRenderer.invoke('mcp:getAuditLog'),
   stopMcpHeadless: () => ipcRenderer.invoke('mcp:stopHeadless'),
-  onMcpOpenViewer: (cb: (req: { id: string; paths: string[]; query?: string | null }) => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, val: { id: string; paths: string[]; query?: string | null }) => cb(val)
+  onMcpOpenViewer: (
+    cb: (req: {
+      id: string;
+      paths: string[];
+      items?: Array<{ path: string; media_type?: 'image' | 'video'; video_id?: number | null; timestamp_sec?: number | null }>;
+      timestamp_sec?: number | null;
+      query?: string | null;
+    }) => void
+  ) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      val: {
+        id: string;
+        paths: string[];
+        items?: Array<{ path: string; media_type?: 'image' | 'video'; video_id?: number | null; timestamp_sec?: number | null }>;
+        timestamp_sec?: number | null;
+        query?: string | null;
+      }
+    ) => cb(val)
     ipcRenderer.on('mcp:open-viewer', handler)
     return () => ipcRenderer.removeListener('mcp:open-viewer', handler)
   },

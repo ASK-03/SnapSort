@@ -69,6 +69,35 @@ class FaissIndex:
             logger.debug("New face ID=%d added (total=%d)", new_id, self.index.ntotal)
             return int(new_id)
 
+    def search_top_k(self, emb: np.ndarray, k: int = 8) -> list[tuple[int, float]]:
+        """Search top-k nearest face vectors, returning [(face_id, cosine_score), ...]."""
+        vec = np.array(emb, dtype="float32").reshape(1, -1)
+        n = float(np.linalg.norm(vec))
+        if n > 0:
+            vec /= n
+
+        with self.lock:
+            k_eff = min(max(0, int(k)), int(self.index.ntotal))
+            if k_eff == 0:
+                return []
+            D, I = self.index.search(vec, k_eff)
+            return [
+                (int(I[0][i]), float(D[0][i]))
+                for i in range(k_eff)
+                if I[0][i] >= 0
+            ]
+
+    def add_vector(self, emb: np.ndarray) -> int:
+        """Unconditionally add a normalized face embedding as a new cluster ID."""
+        vec = np.array(emb, dtype="float32").reshape(1, -1)
+        n = float(np.linalg.norm(vec))
+        if n > 0:
+            vec /= n
+        with self.lock:
+            new_id = int(self.index.ntotal)
+            self.index.add(vec)
+            return new_id
+
     def save(self):
         """Atomically persist the FAISS index using a temporary file and os.replace()."""
         with self.lock:

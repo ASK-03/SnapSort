@@ -9,7 +9,7 @@ export const TopBar = () => {
   const inputRef = useRef<HTMLInputElement>(null);
   const [focused, setFocused] = useState(false);
   const [exampleName, setExampleName] = useState('');
-  const viewerOpen = useAppStore((state) => Boolean(state.lightboxImage));
+  const viewerOpen = useAppStore((state) => Boolean(state.lightboxImage || state.videoViewerSession));
   const isMac = navigator.platform.toUpperCase().includes('MAC');
   const hasAppMenu = !isMac && Boolean(window.electronAPI);
   const themeAction = theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
@@ -99,7 +99,7 @@ export const TopBar = () => {
             type="text"
             name="library-search"
             autoComplete="off"
-            aria-label="Search your photos"
+            aria-label="Search your photos and videos"
             placeholder={showExample ? `Try “${exampleName ? `${exampleName} at the beach` : 'a dog on the beach'}”` : 'Search your library'}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
