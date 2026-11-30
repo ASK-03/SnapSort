@@ -96,6 +96,18 @@ class CLIPProcessor:
         n = np.linalg.norm(emb)
         return emb / n if n > 0 else emb
 
+    def embed_rgb_array(self, rgb_array: np.ndarray) -> np.ndarray:
+        """Return L2-normalised 512-d embedding for an in-memory RGB numpy array."""
+        img = Image.fromarray(rgb_array).convert("RGB").resize((224, 224), Image.BICUBIC)
+        arr = np.array(img, dtype=np.float32) / 255.0
+        arr = (arr - _CLIP_MEAN) / _CLIP_STD
+        pixel_values = arr.transpose(2, 0, 1)[np.newaxis, ...]
+        with self._lock:
+            emb = self._vis_session().run(["image_embeds"], {"pixel_values": pixel_values})[0][0]
+        emb = emb.astype("float32")
+        n = np.linalg.norm(emb)
+        return emb / n if n > 0 else emb
+
     def embed_text(self, text: str) -> np.ndarray:
         """Return L2-normalised 512-d embedding for a text query."""
         with self._lock:

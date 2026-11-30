@@ -10,12 +10,18 @@ interface FaceItem {
   id: number;
   name: string;
   count?: number;
+  video_count?: number;
 }
 
 // Survives unmount so the grid is on screen the instant PersonView closes.
 let facesCache: FaceItem[] = [];
 
 const pluralPhotos = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'photo' : 'photos'}`;
+const pluralVideos = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'video' : 'videos'}`;
+const formatMediaCounts = (face: FaceItem) => {
+  if (face.count === undefined && face.video_count === undefined) return '';
+  return `${pluralPhotos(face.count ?? 0)} · ${pluralVideos(face.video_count ?? 0)}`;
+};
 
 const PersonCard = ({
   face,
@@ -24,7 +30,7 @@ const PersonCard = ({
   face: FaceItem;
   onOpen: (face: FaceItem, el: HTMLElement) => void;
 }) => {
-  const countText = face.count !== undefined ? pluralPhotos(face.count) : '';
+  const countText = formatMediaCounts(face);
   return (
     <button
       type="button"
@@ -190,7 +196,7 @@ const FaceClusterCard = ({
         )}
         {!editing && (
           <span className="text-xs text-text-mute tabular-nums px-0.5">
-            {face.count !== undefined ? pluralPhotos(face.count) : `Cluster #${face.id}`}
+            {formatMediaCounts(face) || `Cluster #${face.id}`}
           </span>
         )}
       </div>
@@ -253,7 +259,7 @@ export const Faces = () => {
       const aHasName = a.name && a.name.trim() !== '' ? 1 : 0;
       const bHasName = b.name && b.name.trim() !== '' ? 1 : 0;
       if (aHasName !== bHasName) return bHasName - aHasName;
-      return (b.count || 0) - (a.count || 0);
+      return (b.count || 0) + (b.video_count || 0) - ((a.count || 0) + (a.video_count || 0));
     });
 
     const primary_id = selected[0].id;

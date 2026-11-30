@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { useAppStore } from '../store';
 import { scanFolder } from '../api';
 import {
+  Film,
   Image as ImageIcon,
   UserCircle,
   Users,
@@ -31,8 +32,11 @@ export const Sidebar = () => {
     scanningFolder,
     setScanningFolder,
     progress,
+    videoProgress,
+    setVideoProgress,
     stats,
     images,
+    videos,
     folderFilter,
     setFolderFilter,
     searchQuery,
@@ -44,26 +48,49 @@ export const Sidebar = () => {
     if (folderPath) {
       setScanningFolder(basename(folderPath));
       setIsScanning(true);
-      await scanFolder(folderPath);
+      const res = await scanFolder(folderPath);
+      if (res && res.total_images === 0 && (res.total_videos ?? 0) > 0) {
+        setViewMode('videos');
+        setFolderFilter(null);
+        if ((res.new_videos ?? 0) > 0) {
+          setVideoProgress({
+            ...videoProgress,
+            is_indexing: true,
+            total_videos: Math.max(videoProgress.total_videos, res.new_videos),
+          });
+        }
+      }
     }
   };
 
   const folders = useMemo(() => {
-    const counts = new Map<string, number>();
+    const counts = new Map<string, { photos: number; videos: number }>();
     for (const path of images) {
       const dir = dirname(path);
-      counts.set(dir, (counts.get(dir) || 0) + 1);
+      const entry = counts.get(dir) || { photos: 0, videos: 0 };
+      entry.photos += 1;
+      counts.set(dir, entry);
     }
-    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
-  }, [images]);
+    for (const video of videos) {
+      const dir = dirname(video.path);
+      const entry = counts.get(dir) || { photos: 0, videos: 0 };
+      entry.videos += 1;
+      counts.set(dir, entry);
+    }
+    return Array.from(counts.entries()).sort(
+      (a, b) => b[1].photos + b[1].videos - (a[1].photos + a[1].videos)
+    );
+  }, [images, videos]);
 
-  const openFolder = (dir: string) => {
-    setFolderFilter(!searchQuery.trim() && folderFilter === dir ? null : dir);
-    setViewMode('photos');
+  const openFolder = (dir: string, counts: { photos: number; videos: number }) => {
+    const nextFilter = !searchQuery.trim() && folderFilter === dir ? null : dir;
+    setFolderFilter(nextFilter);
+    setViewMode(counts.photos === 0 && counts.videos > 0 ? 'videos' : 'photos');
   };
 
   const navItems = [
     { id: 'photos' as const, label: 'All Photos', icon: ImageIcon, count: stats.photos },
+    { id: 'videos' as const, label: 'Videos', icon: Film, count: stats.videos ?? 0 },
     { id: 'faces' as const, label: 'Faces', icon: UserCircle, count: stats.faces },
     { id: 'people' as const, label: 'People', icon: Users, count: stats.people },
   ];
@@ -125,14 +152,18 @@ export const Sidebar = () => {
 
         {folders.length > 0 ? (
           <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 space-y-0.5">
-            {folders.map(([dir, count]) => {
-              const isActive = !searchQuery.trim() && viewMode === 'photos' && folderFilter === dir;
+            {folders.map(([dir, counts]) => {
+              const totalCount = counts.photos + counts.videos;
+              const isActive =
+                !searchQuery.trim() &&
+                (viewMode === 'photos' || viewMode === 'videos') &&
+                folderFilter === dir;
               return (
                 <button
                   key={dir}
                   type="button"
                   aria-current={isActive ? 'page' : undefined}
-                  onClick={() => openFolder(dir)}
+                  onClick={() => openFolder(dir, counts)}
                   className={`pressable flex items-center gap-2.5 w-full px-3 py-1.5 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                     isActive ? 'bg-accent-soft text-accent' : 'text-text-dim hover:text-text hover:bg-surface-hi'
                   }`}
@@ -141,7 +172,7 @@ export const Sidebar = () => {
                   <Folder size={14} strokeWidth={1.75} className={isActive ? 'text-accent' : 'text-text-mute'} />
                   <span className="flex-1 text-left truncate text-[13px] font-medium">{basename(dir)}</span>
                   <span className={`text-xs tabular-nums ${isActive ? 'text-accent' : 'text-text-mute'}`}>
-                    {count.toLocaleString()}
+                    {totalCount.toLocaleString()}
                   </span>
                 </button>
               );
@@ -173,6 +204,35 @@ export const Sidebar = () => {
           <div className="flex justify-between text-xs text-text-dim tabular-nums">
             <span>{progress.processed.toLocaleString()} / {progress.total.toLocaleString()}</span>
             <span>On device</span>
+          </div>
+        </div>
+      )}
+
+      {/* Video indexing progress */}
+      {videoProgress.is_indexing && (
+        <div role="status" aria-live="polite" className="reveal-soft p-3 mx-3 mb-2 bg-surface-hi rounded-lg border border-border flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-text">
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-accent flex-shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {videoProgress.current_video_path
+                  ? `Indexing ${basename(videoProgress.current_video_path)}…`
+                  : 'Indexing videos…'}
+              </span>
+            </span>
+            <span className="tabular-nums text-text-dim flex-shrink-0">
+              {Math.round(Math.min(1, Math.max(0, videoProgress.current_progress)) * 100)}%
+            </span>
+          </div>
+          <div className="w-full bg-border rounded-full h-1.5 overflow-hidden">
+            <div
+              className="bg-accent h-full w-full rounded-full origin-left transition-transform duration-200 ease-out-ui"
+              style={{ transform: `scaleX(${Math.min(1, Math.max(0, videoProgress.current_progress))})` }}
+            />
+          </div>
+          <div className="flex justify-between text-xs text-text-dim tabular-nums">
+            <span>{videoProgress.completed_videos.toLocaleString()} / {videoProgress.total_videos.toLocaleString()} videos</span>
+            <span>{videoProgress.current_stage}</span>
           </div>
         </div>
       )}

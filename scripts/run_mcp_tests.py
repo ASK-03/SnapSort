@@ -17,6 +17,7 @@ FAST_SUITES = [
     "backend/tests/test_mcp_e2e.py",
     "backend/tests/test_mcp_security.py",
     "backend/tests/test_mcp_race_conditions.py",
+    "backend/tests/test_mcp_videos.py",
 ]
 
 STRESS_SUITES = [

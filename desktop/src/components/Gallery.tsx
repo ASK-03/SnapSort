@@ -1,10 +1,11 @@
 import { useAppStore } from '../store';
-import { getPreviewUrl, getSearch, scanFolder } from '../api';
-import { X, Grid2X2, Folder, Search, FolderPlus } from 'lucide-react';
+import { getPreviewUrl, getSearch, scanFolder, searchVideos, type VideoItem } from '../api';
+import { X, Grid2X2, Folder, Search, FolderPlus, Film } from 'lucide-react';
 import { withViewTransition } from '../lib/viewTransition';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { VirtuosoGrid } from 'react-virtuoso';
+import { VideoCard } from './VideoCard';
 
 const MISSING_TILE =
   "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23888888' stroke-opacity='0.45' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><path d='M3 3l18 18M21 15l-5-5L5 21M8 8a1 1 0 100-2 1 1 0 000 2'/><path d='M21 17V5a2 2 0 00-2-2H7M3 7v12a2 2 0 002 2h12'/></svg>";
@@ -119,7 +120,9 @@ export const PhotoGrid = ({ paths, cols }: { paths: string[]; cols: number }) =>
 
 type SearchState =
   | { status: 'waiting' | 'loading' | 'error' }
-  | { status: 'ready'; paths: string[] };
+  | { status: 'ready'; paths: string[]; videos: VideoItem[] };
+
+type VideoLengthFilter = 'any' | 'short' | 'medium' | 'long';
 
 function SearchResults({ query, cols, zoom, onZoomChange }: {
   query: string;
@@ -127,18 +130,34 @@ function SearchResults({ query, cols, zoom, onZoomChange }: {
   zoom: number;
   onZoomChange: (v: number) => void;
 }) {
-  const setSearchQuery = useAppStore((s) => s.setSearchQuery);
+  const {
+    searchScope,
+    setSearchScope,
+    setSearchQuery,
+    setVideoViewerSession,
+    setLightboxImage,
+    setLastLightboxTrigger,
+    imageVersions,
+  } = useAppStore();
   const [result, setResult] = useState<SearchState>({ status: 'waiting' });
   const [attempt, setAttempt] = useState(0);
+  const [lengthFilter, setLengthFilter] = useState<VideoLengthFilter>('any');
 
   useEffect(() => {
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       setResult({ status: 'loading' });
       try {
-        const matches = await getSearch(query, controller.signal);
+        const [photoMatches, videoRes] = await Promise.all([
+          getSearch(query, controller.signal),
+          searchVideos(query, controller.signal).catch(() => ({ videos: [], total_matches: 0 })),
+        ]);
         if (!controller.signal.aborted) {
-          setResult({ status: 'ready', paths: matches.map((match) => match.path) });
+          setResult({
+            status: 'ready',
+            paths: photoMatches.map((match) => match.path),
+            videos: Array.isArray(videoRes?.videos) ? videoRes.videos : [],
+          });
         }
       } catch {
         if (!controller.signal.aborted) setResult({ status: 'error' });
@@ -150,15 +169,39 @@ function SearchResults({ query, cols, zoom, onZoomChange }: {
     };
   }, [query, attempt]);
 
+  const rawPhotos = result.status === 'ready' ? result.paths : [];
+  const rawVideos = result.status === 'ready' ? result.videos : [];
+  const filteredVideos = useMemo(() => {
+    if (lengthFilter === 'any') return rawVideos;
+    return rawVideos.filter((v) => {
+      if (lengthFilter === 'short') return v.duration < 60;
+      if (lengthFilter === 'medium') return v.duration >= 60 && v.duration <= 300;
+      return v.duration > 300;
+    });
+  }, [rawVideos, lengthFilter]);
+
+  const showVideos = searchScope === 'all' || searchScope === 'videos';
+  const showPhotos = searchScope === 'all' || searchScope === 'photos';
+  const visibleVideoCount = showVideos ? filteredVideos.length : 0;
+  const visiblePhotoCount = showPhotos ? rawPhotos.length : 0;
+  const totalVisible = visibleVideoCount + visiblePhotoCount;
+
   let summary = '';
   if (result.status === 'loading') summary = 'Searching…';
   if (result.status === 'error') summary = 'Search could not finish';
   if (result.status === 'ready') {
-    const count = result.paths.length;
-    if (!count) summary = 'No matching photos';
-    else if (count === 20) summary = 'Top 20 matches';
-    else summary = count === 1 ? '1 match' : `${count.toLocaleString()} matches`;
+    if (!totalVisible) summary = 'No matching items';
+    else summary = `${visibleVideoCount} ${visibleVideoCount === 1 ? 'video' : 'videos'} · ${visiblePhotoCount} ${visiblePhotoCount === 1 ? 'photo' : 'photos'}`;
   }
+
+  const openVideoAt = (videoId: number, startSec: number) => {
+    setVideoViewerSession({
+      videoId,
+      startTime: startSec,
+      query,
+      playlist: filteredVideos.map((v) => ({ videoId: v.id, filename: v.filename })),
+    });
+  };
 
   return (
     <>
@@ -169,17 +212,122 @@ function SearchResults({ query, cols, zoom, onZoomChange }: {
             {summary ? `· ${summary}` : ''}
           </span>
         </div>
-        <DensityControl zoom={zoom} onChange={onZoomChange} />
+        <div className="flex items-center gap-3 flex-wrap">
+          <div className="inline-flex items-center bg-surface border border-border rounded-lg p-0.5">
+            {(['all', 'photos', 'videos'] as const).map((scope) => (
+              <button
+                key={scope}
+                type="button"
+                onClick={() => setSearchScope(scope)}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium capitalize cursor-pointer ${
+                  searchScope === scope
+                    ? 'bg-accent-soft text-accent'
+                    : 'text-text-dim hover:text-text'
+                }`}
+              >
+                {scope}
+              </button>
+            ))}
+          </div>
+          {showVideos && (
+            <div className="inline-flex items-center gap-1">
+              {(
+                [
+                  ['any', 'Any length'],
+                  ['short', '< 1m'],
+                  ['medium', '1–5m'],
+                  ['long', '> 5m'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setLengthFilter(key)}
+                  className={`px-2.5 py-1 rounded-full text-xs font-medium border cursor-pointer ${
+                    lengthFilter === key
+                      ? 'border-accent bg-accent-soft text-accent'
+                      : 'border-border bg-surface text-text-dim hover:text-text'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+          {showPhotos && <DensityControl zoom={zoom} onChange={onZoomChange} />}
+        </div>
       </header>
       <div className="search-results-grid flex-1 min-h-0 px-6 pb-2 overflow-hidden">
-        {result.status === 'ready' && result.paths.length > 0 && <PhotoGrid paths={result.paths} cols={cols} />}
-        {(result.status === 'error' || (result.status === 'ready' && !result.paths.length)) && (
+        {result.status === 'ready' && totalVisible > 0 && (
+          searchScope === 'photos' ? (
+            <PhotoGrid paths={rawPhotos} cols={cols} />
+          ) : (
+            <div className="h-full overflow-y-auto pb-6 space-y-6">
+              {showVideos && filteredVideos.length > 0 && (
+                <section>
+                  {searchScope === 'all' && (
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-text-mute mb-2.5 flex items-center gap-1.5">
+                      <Film size={13} aria-hidden="true" />
+                      <span>Videos ({filteredVideos.length})</span>
+                    </h2>
+                  )}
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-3.5">
+                    {filteredVideos.map((v, idx) => (
+                      <VideoCard
+                        key={v.id}
+                        video={v}
+                        isBestMatch={idx === 0}
+                        onOpen={openVideoAt}
+                      />
+                    ))}
+                  </div>
+                </section>
+              )}
+              {showPhotos && rawPhotos.length > 0 && (
+                <section>
+                  {searchScope === 'all' && (
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-text-mute mb-2.5">
+                      Photos ({rawPhotos.length})
+                    </h2>
+                  )}
+                  <div className={`grid gap-2 ${GRID_COLS_CLASS[cols] ?? 'grid-cols-4'}`}>
+                    {rawPhotos.map((path) => {
+                      const name = basename(path);
+                      const ver = imageVersions[path];
+                      const src = ver ? `${getPreviewUrl(path)}&v=${ver}` : getPreviewUrl(path);
+                      return (
+                        <button
+                          key={path}
+                          type="button"
+                          onClick={() => {
+                            setLastLightboxTrigger(path);
+                            withViewTransition(() => flushSync(() => setLightboxImage(path, rawPhotos)));
+                          }}
+                          className="tile-pressable img-frame-outline group block w-full aspect-square rounded-md overflow-hidden bg-surface-hi cursor-pointer"
+                        >
+                          <img
+                            src={src}
+                            alt={name}
+                            loading="lazy"
+                            decoding="async"
+                            className="hover-zoom-img w-full h-full object-cover block"
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+            </div>
+          )
+        )}
+        {(result.status === 'error' || (result.status === 'ready' && totalVisible === 0)) && (
           <div className="reveal-soft h-full flex flex-col items-center justify-center gap-3 text-center">
             <div className="w-12 h-12 rounded-xl bg-surface border border-border grid place-items-center text-text-dim">
               <Search size={20} strokeWidth={1.75} aria-hidden="true" />
             </div>
             <h2 className="text-base font-semibold text-text">
-              {result.status === 'error' ? 'Search could not finish' : 'No matching photos'}
+              {result.status === 'error' ? 'Search could not finish' : 'No matching photos or videos'}
             </h2>
             <p className="text-[13px] text-text-dim max-w-[34ch]">
               {result.status === 'error'

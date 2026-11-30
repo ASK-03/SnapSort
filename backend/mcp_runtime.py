@@ -38,6 +38,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "allow_previews": False,
     "max_preview_images": 5,
     "max_headless_scan_images": 5000,
+    "max_headless_scan_videos": 50,
     "approved_roots": [],
 }
 
@@ -175,6 +176,11 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
             policy["max_headless_scan_images"] = max(1, min(100000, int(cap)))
         except (TypeError, ValueError):
             policy["max_headless_scan_images"] = DEFAULT_POLICY["max_headless_scan_images"]
+        v_cap = raw.get("max_headless_scan_videos", DEFAULT_POLICY["max_headless_scan_videos"])
+        try:
+            policy["max_headless_scan_videos"] = max(1, min(10000, int(v_cap)))
+        except (TypeError, ValueError):
+            policy["max_headless_scan_videos"] = DEFAULT_POLICY["max_headless_scan_videos"]
         policy["approved_roots"] = _normalize_roots(raw.get("approved_roots", []))
     return policy
 

@@ -471,7 +471,7 @@ class TestStdioMcpSubprocessHeadless(unittest.TestCase):
             self.assertIn("local file-reading", instructions)
 
             tools = client.list_tools()
-            self.assertEqual(len(tools), 9)
+            self.assertEqual(len(tools), 13)
             tools_by_name = {t["name"]: t for t in tools}
             for name, tool in tools_by_name.items():
                 ann = tool.get("annotations")

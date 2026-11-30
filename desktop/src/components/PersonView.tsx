@@ -2,24 +2,36 @@ import { useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { ArrowLeft, Pencil } from 'lucide-react';
 import { useAppStore } from '../store';
-import { api, getFaceThumbnailUrl, getImagesForFace } from '../api';
+import {
+  api,
+  getFaceThumbnailUrl,
+  getImagesForFace,
+  getVideosForFace,
+  type VideoItem,
+} from '../api';
 import { withViewTransition } from '../lib/viewTransition';
 import { PhotoGrid } from './Gallery';
+import { VideoCard } from './VideoCard';
 
 export const PERSON_AVATAR_VT = 'person-avatar';
 export const personNav = { returnId: null as number | null };
 
 const pluralPhotos = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'photo' : 'photos'}`;
+const pluralVideos = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'video' : 'videos'}`;
 
 export const PersonView = () => {
-  const { selectedPerson, setSelectedPerson } = useAppStore();
+  const { selectedPerson, setSelectedPerson, setVideoViewerSession } = useAppStore();
   const [paths, setPaths] = useState<string[]>([]);
+  const [videos, setVideos] = useState<VideoItem[]>([]);
+  const [tab, setTab] = useState<'photos' | 'videos'>('photos');
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
 
   useEffect(() => {
     if (!selectedPerson) return;
+    setTab('photos');
     getImagesForFace(selectedPerson.id).then(setPaths).catch(console.error);
+    getVideosForFace(selectedPerson.id).then(setVideos).catch(console.error);
   }, [selectedPerson]);
 
   if (!selectedPerson) return null;
@@ -94,11 +106,66 @@ export const PersonView = () => {
               </button>
             </div>
           )}
-          <p className="text-sm text-text-mute mt-1 tabular-nums">{pluralPhotos(paths.length)}</p>
+          <div className="flex items-center gap-3 mt-1.5 flex-wrap">
+            <p className="text-sm text-text-mute tabular-nums">
+              {pluralPhotos(paths.length)} · {pluralVideos(videos.length)}
+            </p>
+            <div className="inline-flex items-center bg-surface border border-border rounded-lg p-0.5">
+              <button
+                type="button"
+                onClick={() => setTab('photos')}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                  tab === 'photos'
+                    ? 'bg-accent-soft text-accent'
+                    : 'text-text-dim hover:text-text'
+                }`}
+              >
+                Photos ({paths.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('videos')}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                  tab === 'videos'
+                    ? 'bg-accent-soft text-accent'
+                    : 'text-text-dim hover:text-text'
+                }`}
+              >
+                Videos ({videos.length})
+              </button>
+            </div>
+          </div>
         </div>
       </header>
       <div className="flex-1 px-6 pb-2 overflow-hidden">
-        <PhotoGrid paths={paths} cols={4} />
+        {tab === 'photos' ? (
+          <PhotoGrid paths={paths} cols={4} />
+        ) : (
+          <div className="h-full overflow-y-auto pb-6">
+            {videos.length > 0 ? (
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-3.5">
+                {videos.map((v) => (
+                  <VideoCard
+                    key={v.id}
+                    video={v}
+                    onOpen={(videoId, startSec) =>
+                      setVideoViewerSession({
+                        videoId,
+                        startTime: startSec,
+                        query: selectedPerson.name,
+                        playlist: videos.map((item) => ({ videoId: item.id, filename: item.filename })),
+                      })
+                    }
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="h-full flex items-center justify-center text-sm text-text-mute">
+                No indexed videos found for {selectedPerson.name}.
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

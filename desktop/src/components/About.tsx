@@ -8,7 +8,7 @@ export const About = () => {
 
   return (
     <div className="flex-1 flex flex-col bg-bg text-text h-full overflow-y-auto p-8 items-center justify-center">
-      <div className="max-w-md w-full text-center">
+      <div className="max-w-[468px] w-full text-center">
         <div className="w-24 h-24 bg-surface rounded-2xl mx-auto mb-6 shadow-sm flex items-center justify-center p-2 border border-border">
           <img
             src="./snapsort-logo.png"
@@ -17,16 +17,26 @@ export const About = () => {
           />
         </div>
         <h1 className="text-3xl font-bold tracking-tight text-text mb-2">SnapSort</h1>
-        <p className="text-sm text-text-dim mb-8">Version 3.0.10 (Offline-First Privacy Edition)</p>
+        <p className="text-sm text-text-dim mb-8">Version 3.1.0 (Offline-First Privacy Edition)</p>
 
         <div className="bg-surface border border-border rounded-xl p-6 mb-8 text-left">
           <p className="text-text-dim text-sm leading-relaxed mb-4">
-            SnapSort is an open-source, AI-powered local photo manager. It uses on-device machine learning to index,
-            categorize, and make your entire image library searchable without ever sending your private data to the cloud.
+            SnapSort is an open-source, AI-powered local photo and video manager. It uses on-device machine learning to
+            index, recognize people, and search photos and video moments without sending your private data to the cloud.
           </p>
-          <div className="flex items-center gap-2 text-xs text-text-mute mt-6 pt-4 border-t border-border">
+          <div className="grid grid-cols-3 gap-2 mb-5">
+            {['Photo & Video', 'Face Timelines', 'Local MCP'].map((label) => (
+              <span
+                key={label}
+                className="bg-surface-hi border border-border text-text-dim text-xs font-medium py-1.5 px-2 rounded-lg text-center truncate"
+              >
+                {label}
+              </span>
+            ))}
+          </div>
+          <div className="flex items-center gap-2 text-xs text-text-mute pt-4 border-t border-border">
             <span className="w-2 h-2 rounded-full bg-success" aria-hidden="true" />
-            <span>100% Offline Processing</span>
+            <span>100% Offline Processing · Zero Cloud Uploads</span>
           </div>
         </div>
 

@@ -26,9 +26,18 @@ let heartbeatTimer: ReturnType<typeof setInterval> | null = null
 let viewerPollTimer: ReturnType<typeof setInterval> | null = null
 let isDetaching = false
 
+interface McpViewerItem {
+  path: string
+  media_type?: 'image' | 'video'
+  video_id?: number | null
+  timestamp_sec?: number | null
+}
+
 interface McpViewerRequest {
   id: string
   paths: string[]
+  items?: McpViewerItem[]
+  timestamp_sec?: number | null
   query?: string | null
 }
 
@@ -46,6 +55,7 @@ interface McpPolicy {
   allow_previews: boolean
   max_preview_images: number
   max_headless_scan_images: number
+  max_headless_scan_videos: number
   approved_roots: string[]
 }
 
@@ -59,6 +69,7 @@ const DEFAULT_POLICY: McpPolicy = {
   allow_previews: false,
   max_preview_images: 5,
   max_headless_scan_images: 5000,
+  max_headless_scan_videos: 50,
   approved_roots: [],
 }
 
@@ -122,6 +133,7 @@ function normalizePolicy(raw: Partial<McpPolicy> | null | undefined): McpPolicy 
     }
   }
   const cap = Number(raw?.max_headless_scan_images ?? DEFAULT_POLICY.max_headless_scan_images)
+  const vCap = Number(raw?.max_headless_scan_videos ?? DEFAULT_POLICY.max_headless_scan_videos)
   const maxPreview = Number(raw?.max_preview_images ?? DEFAULT_POLICY.max_preview_images)
   return {
     version: 1,
@@ -133,6 +145,7 @@ function normalizePolicy(raw: Partial<McpPolicy> | null | undefined): McpPolicy 
     allow_previews: Boolean(raw?.allow_previews),
     max_preview_images: Number.isFinite(maxPreview) ? Math.max(1, Math.min(10, Math.round(maxPreview))) : 5,
     max_headless_scan_images: Number.isFinite(cap) ? Math.max(1, Math.min(100000, Math.round(cap))) : 5000,
+    max_headless_scan_videos: Number.isFinite(vCap) ? Math.max(1, Math.min(10000, Math.round(vCap))) : 50,
     approved_roots,
   }
 }
@@ -572,8 +585,8 @@ app.whenReady().then(async () => {
     if (
       rawReq &&
       typeof rawReq === 'object' &&
-      Array.isArray((rawReq as McpViewerRequest).paths) &&
-      (rawReq as McpViewerRequest).paths.length > 0
+      ((Array.isArray((rawReq as McpViewerRequest).paths) && (rawReq as McpViewerRequest).paths.length > 0) ||
+        (Array.isArray((rawReq as McpViewerRequest).items) && (rawReq as McpViewerRequest).items!.length > 0))
     ) {
       const req = rawReq as McpViewerRequest
       pendingViewerRequest = req
